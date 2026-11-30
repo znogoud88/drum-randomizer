@@ -66,6 +66,14 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid 
 .wcard li { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid var(--line); }
 .wcard li b { font-weight: 600; }
 .wcard li span { color: var(--muted); font-family: var(--mono); font-size: 13px; white-space: nowrap; }
+/* group rehearsal card: one row per song, its parts as chips; a pressed chip is a part the band has learned (left out) */
+.wcard .gsong { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.wcard .gsong b { font-weight: 600; font-size: 14px; }
+.wcard .gparts { display: flex; flex-wrap: wrap; gap: 6px; }
+.wcard .gparts button { appearance: none; border: 1px solid var(--line); background: transparent; color: var(--ink); border-radius: 999px; padding: 4px 10px; font: 500 12px var(--body); cursor: pointer; }
+.wcard .gparts button:hover { border-color: var(--muted); }
+.wcard .gparts button[aria-pressed="true"] { color: var(--muted); border-style: dashed; text-decoration: line-through; }
+.wcard .hint { font-size: 12px; color: var(--muted); margin: 0; }
 .primary { background: var(--brass); color: var(--brass-ink); border: 0; border-radius: 8px; padding: 12px 16px; font: 700 16px var(--body); cursor: pointer; justify-self: start; }
 
 /* ---------- workout clock ---------- */
@@ -253,6 +261,7 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
       <div class="modes" role="group" aria-label="Режим">
         <button id="modeWorkout" aria-pressed="true">Тренировка</button>
         <button id="modeFree" aria-pressed="false">Свободно</button>
+        <button id="modeGroup" aria-pressed="false">Групповая</button>
       </div>
     </div>
     <div id="status" role="status" aria-live="polite">Загружаю звук…</div>
@@ -396,6 +405,9 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
   let workouts = [];
   let countdownUrl = null;
   let mode = store.get("mode", "workout");
+  // The band has its own memory: in the "group" mode tempo, "learned" marks and "last played" live under g-prefixed keys,
+  // so what is marked or sped up at home does not change the rehearsal and the other way round. Stars are shared.
+  const P = () => (mode === "group" ? "g" : "");
   let current = null;
   let baseTempo = 0;
   let drumTracks = [];
@@ -523,7 +535,7 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
       for (const t of score.tracks) for (const st of t.staves) {
         if (!(st.showStandardNotation || st.showTablature || st.showSlash || st.showNumbered)) st.showStandardNotation = true;
       }
-      const saved = store.get("speed:" + ex.id, 1);
+      const saved = store.get(P() + "speed:" + ex.id, mode === "group" ? groupCfg().tempo : 1);
       $("speed").value = clampPct(Math.round(saved * (opts.tempoFactor || 1) * 100));
       updateTempoLabel();
       $("paperEmpty").hidden = true;
@@ -583,8 +595,8 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
 
   // ---------- smart random ----------
   const isStar = (ex) => !!store.get("star:" + ex.id, false);
-  const lastPlayed = (ex) => store.get("last:" + ex.id, 0);
-  function markPlayed(ex) { store.set("last:" + ex.id, Date.now()); }
+  const lastPlayed = (ex) => store.get(P() + "last:" + ex.id, 0);
+  function markPlayed(ex) { store.set(P() + "last:" + ex.id, Date.now()); }
   function weight(ex) {
     const last = lastPlayed(ex);
     // never played: top priority; otherwise grows from 1 (today) to 3 (two weeks or more)
@@ -640,7 +652,7 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
   const exName = (ex) => ex.song ? pretty(ex.part) : ex.name; // what the deck and the "next" line call it
   // parts of one song in alphabetical order; "learned" parts are marked by the player and kept in the browser
   const partsOf = (key) => exercises.filter((e) => e.category === "songs" && songKey(e) === key).sort((a, b) => a.part.localeCompare(b.part));
-  const isDone = (ex) => !!store.get("done:" + ex.id, false);
+  const isDone = (ex) => !!store.get(P() + "done:" + ex.id, false);
   const picksOf = (key) => store.get("picks:" + key, 0);
   // every song of a group, most often chosen first
   function songsOf(group) {
@@ -750,7 +762,8 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
   function renderPicker() {
     const box = $("picker");
     box.textContent = "";
-    for (const w of workouts) {
+    if (mode === "group") return renderGroupPicker(box);
+    for (const w of workouts.filter((x) => x.kind !== "group")) {
       const steps = expand(w);
       const card = document.createElement("article"); card.className = "wcard";
       const h = document.createElement("h2"); h.textContent = w.title;
@@ -773,6 +786,93 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
       card.appendChild(ol);
       const go = document.createElement("button"); go.className = "primary"; go.textContent = "Начать";
       go.addEventListener("click", () => askSongs(w));
+      card.appendChild(go);
+      box.appendChild(card);
+    }
+  }
+
+  // ---------- group rehearsal ----------
+  // Every part of one band's songs in a row: parts grouped by song (songs and parts in alphabetical order), `play` minutes each,
+  // `rest` between them, starting at `tempo` of the file tempo (a tempo changed by hand is remembered per part, for the band).
+  // No longer than `max` minutes: when there are more parts than fit, a weighted random (long not played with the band first)
+  // takes as many as fit. Parts the band marked "learned" are left out. Settings: the entry with "kind": "group" in workouts.json.
+  const groupCfg = () => Object.assign({ play: 4, rest: 1, tempo: 0.85, max: 60 }, workouts.find((w) => w.kind === "group") || {});
+  const groupBands = () => SONG_PREFIXES.filter((p) => songsIn(p.id).length);
+  const groupFit = (cfg = groupCfg()) => Math.max(1, Math.floor((cfg.max + cfg.rest) / (cfg.play + cfg.rest)));
+  const groupMinutes = (n, cfg = groupCfg()) => n * cfg.play + Math.max(0, n - 1) * cfg.rest;
+  const bySong = (a, b) => songKey(a).localeCompare(songKey(b)) || a.part.localeCompare(b.part);
+  function groupPool(band) {
+    const all = songsIn(band);
+    const pending = all.filter((e) => !isDone(e));
+    return pending.length ? pending : all;
+  }
+  function groupPlan(band) {
+    let pool = groupPool(band).slice();
+    const fit = groupFit();
+    if (pool.length > fit) {
+      const chosen = [];
+      while (chosen.length < fit) { const ex = weightedPick(pool); chosen.push(ex); pool = pool.filter((e) => e !== ex); }
+      pool = chosen;
+    }
+    return pool.sort(bySong);
+  }
+  const DOT_VARS = ["--brass", "--rest", "--ok", "--danger"]; // one colour per song on the step dots, cycling
+  function groupSteps(list) {
+    const cfg = groupCfg(), steps = [], plan = new Map();
+    const songs = [...new Set(list.map(songKey))];
+    list.forEach((ex, k) => {
+      if (k && cfg.rest) steps.push({ kind: "rest", label: "Отдых", sec: cfg.rest * 60 });
+      plan.set(steps.length, ex);
+      steps.push({ kind: "play", category: "songs", label: pretty(ex.song), part: k + 1, parts: list.length, set: 1, sets: 1, sec: cfg.play * 60, tempo: 1, cvar: DOT_VARS[songs.indexOf(songKey(ex)) % DOT_VARS.length] });
+    });
+    return { steps, plan };
+  }
+  const groupTitle = (band) => "Групповая · " + groupLabel(band);
+  function startGroup(band, list = groupPlan(band)) {
+    if (!list.length) return setStatus("У " + groupLabel(band) + " пока нет частей песен.", true);
+    audio(); loadCue();
+    const g = groupSteps(list);
+    run = { w: { id: "group", title: groupTitle(band) }, band, steps: g.steps, idx: -1, pausedAt: 0, pausedTotal: 0, plan: g.plan, used: new Set(list.map((e) => e.id)), elapsedBefore: 0, songGroup: band, song: null };
+    $("picker").hidden = true; $("clock").hidden = false;
+    $("wPause").hidden = false; $("wSkip").hidden = false; $("wStop").textContent = "Закончить"; stopArmed = false;
+    renderDots();
+    keepAwake();
+    enterStep(0);
+    clearInterval(tick); tick = setInterval(update, 100);
+  }
+  function renderGroupPicker(box) {
+    const cfg = groupCfg(), fit = groupFit(cfg), bands = groupBands();
+    if (!bands.length) { const p = document.createElement("p"); p.textContent = "Пока нет песен групп: файлы называются группа_песня_часть.gp."; box.appendChild(p); return; }
+    for (const band of bands) {
+      const all = songsIn(band.id).slice().sort(bySong), pool = groupPool(band.id), n = Math.min(pool.length, fit);
+      const card = document.createElement("article"); card.className = "wcard";
+      const h = document.createElement("h2"); h.textContent = band.label;
+      const m = document.createElement("span"); m.textContent = groupMinutes(n, cfg) + " мин"; h.appendChild(m);
+      card.appendChild(h);
+      const p = document.createElement("p");
+      p.textContent = n + " " + pluralParts(n) + " подряд, по песням: " + cfg.play + " мин игра, " + cfg.rest + " мин отдых, старт с " + Math.round(cfg.tempo * 100) + "% темпа файла. Темп, поднятый руками, запоминается для группы."
+        + (pool.length > fit ? " Частей " + pool.length + ", в " + cfg.max + " мин влезает " + fit + ": остальные отсеет рандом, давно не игранные с группой выпадают чаще." : "");
+      card.appendChild(p);
+      const keys = [...new Set(all.map(songKey))];
+      for (const key of keys) {
+        const row = document.createElement("div"); row.className = "gsong";
+        const parts = all.filter((e) => songKey(e) === key);
+        const name = document.createElement("b"); name.textContent = pretty(parts[0].song); row.appendChild(name);
+        const chips = document.createElement("div"); chips.className = "gparts";
+        for (const ex of parts) {
+          const b = document.createElement("button"); b.type = "button";
+          b.setAttribute("aria-pressed", isDone(ex));
+          b.textContent = (isDone(ex) ? "✓ " : "") + pretty(ex.part);
+          b.title = (isDone(ex) ? "Уверенно, в тренировку не попадает. " : "") + "С группой: " + ago(lastPlayed(ex));
+          b.addEventListener("click", () => toggleDone(ex));
+          chips.appendChild(b);
+        }
+        row.appendChild(chips); card.appendChild(row);
+      }
+      const hint = document.createElement("p"); hint.className = "hint"; hint.textContent = "Нажми на часть, чтобы отметить её «уверенно»: в групповую она больше не попадёт. Отметки группы отдельные от твоих личных.";
+      card.appendChild(hint);
+      const go = document.createElement("button"); go.className = "primary"; go.textContent = "Начать";
+      go.addEventListener("click", () => startGroup(band.id));
       card.appendChild(go);
       box.appendChild(card);
     }
@@ -924,7 +1024,8 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
     if (!st) return;
     const rem = remainingSec();
     $("stepLabel").textContent = st.kind === "play" ? st.label : st.label;
-    $("stepSub").textContent = st.kind === "play"
+    const gex = run.band && st.kind === "play" ? run.plan.get(run.idx) : null;
+    $("stepSub").textContent = gex ? exName(gex) + " · часть " + st.part + " из " + st.parts : st.kind === "play"
       ? [st.category === "songs" && run.song ? pretty(run.song.split("_")[0]) + " — " + pretty(run.song.split("_")[1]) : st.category === "songs" && run.songGroup ? groupLabel(run.songGroup) : "", st.sets > 1 ? "подход " + st.set + " из " + st.sets : "", st.tempo !== 1 ? "темп " + Math.round(st.tempo * 100) + "%" : ""].filter(Boolean).join(" · ")
       : "";
     $("remaining").textContent = fmt(rem);
@@ -932,7 +1033,7 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
     let nextText = "";
     if (n) {
       if (n.kind === "play") { const ex = run.plan.get(run.idx + 1); nextText = "Дальше: <b>" + n.label + "</b>" + (ex ? " · " + escapeHtml(exName(ex)) : ""); }
-      else if (n.kind === "rest") { const n2 = run.steps[run.idx + 2]; nextText = "Дальше: отдых " + fmt(n.sec) + (n2 && n2.kind === "play" ? ", потом <b>" + n2.label + "</b>" : n2 ? ", потом <b>" + n2.label + "</b>" : ""); }
+      else if (n.kind === "rest") { const n2 = run.steps[run.idx + 2]; nextText = "Дальше: отдых " + fmt(n.sec) + (n2 && n2.kind === "play" ? ", потом <b>" + n2.label + "</b>" + (run.band && run.plan.get(run.idx + 2) ? " · " + escapeHtml(exName(run.plan.get(run.idx + 2))) : "") : n2 ? ", потом <b>" + n2.label + "</b>" : ""); }
       else nextText = "Дальше: <b>" + n.label + "</b>";
     } else nextText = "Последний шаг";
     $("nextUp").innerHTML = nextText;
@@ -946,13 +1047,15 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
   function escapeHtml(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
   function renderDots() {
     const box = $("stepDots"); box.textContent = "";
-    for (const st of run.steps) {
+    run.steps.forEach((st, k) => {
       const i = document.createElement("i");
       if (st.kind === "rest") i.className = "r";
-      if (st.category) i.dataset.cat = st.category;
-      i.title = st.label + (st.sets > 1 ? " " + st.set + "/" + st.sets : "") + " · " + fmt(st.sec);
+      if (st.cvar) i.style.setProperty("--c", "var(" + st.cvar + ")"); // group rehearsal: one colour per song
+      else if (st.category) i.dataset.cat = st.category;
+      const gex = run.band && st.kind === "play" ? run.plan.get(k) : null;
+      i.title = st.label + (gex ? " · " + exName(gex) : "") + (st.sets > 1 ? " " + st.set + "/" + st.sets : "") + " · " + fmt(st.sec);
       box.appendChild(i);
-    }
+    });
   }
 
   function togglePause() {
@@ -980,7 +1083,7 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
     if (!run || run.done) return;
     const now = run.pausedAt || performance.now();
     store.set("run", {
-      w: run.w.id, idx: run.idx, songGroup: run.songGroup, song: run.song, elapsedBefore: run.elapsedBefore,
+      w: run.w.id, band: run.band || null, idx: run.idx, songGroup: run.songGroup, song: run.song, elapsedBefore: run.elapsedBefore,
       stepElapsed: run.idx >= 0 ? now - run.stepStart - run.pausedTotal : 0,
       plan: [...run.plan].map(([i, ex]) => [i, ex && ex.id]), used: [...run.used], at: Date.now(),
     });
@@ -989,12 +1092,21 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
   function resumeRun() {
     const s = store.get("run", null);
     if (!s || Date.now() - s.at > 6 * 3600e3) { clearRun(); return false; }
-    const w = workouts.find((x) => x.id === s.w);
+    const isGroup = s.w === "group" && !!s.band;
+    const w = isGroup ? { id: "group", title: groupTitle(s.band) } : workouts.find((x) => x.id === s.w && x.kind !== "group");
     if (!w || s.idx < 0) { clearRun(); return false; }
-    setMode("workout");
+    setMode(isGroup ? "group" : "workout");
+    if (isGroup) {
+      // the steps of a group rehearsal are its planned parts in order
+      const list = s.plan.map(([, id]) => exercises.find((e) => e.id === id));
+      if (!list.length || list.some((e) => !e)) { clearRun(); return false; }
+      const g = groupSteps(list);
+      run = { w, band: s.band, steps: g.steps, idx: -1, pausedAt: 0, pausedTotal: 0, plan: g.plan, used: new Set(s.used), elapsedBefore: s.elapsedBefore, songGroup: s.band, song: null };
+    } else {
+      run = { w, steps: expand(w), idx: -1, pausedAt: 0, pausedTotal: 0, plan: new Map(), used: new Set(s.used), elapsedBefore: s.elapsedBefore, songGroup: s.songGroup, song: s.song };
+      for (const [i, id] of s.plan) { const ex = exercises.find((e) => e.id === id); if (ex) run.plan.set(i, ex); }
+    }
     audio(); loadCue();
-    run = { w, steps: expand(w), idx: -1, pausedAt: 0, pausedTotal: 0, plan: new Map(), used: new Set(s.used), elapsedBefore: s.elapsedBefore, songGroup: s.songGroup, song: s.song };
-    for (const [i, id] of s.plan) { const ex = exercises.find((e) => e.id === id); if (ex) run.plan.set(i, ex); }
     if (s.idx >= run.steps.length) { clearRun(); run = null; return false; }
     $("picker").hidden = true; $("clock").hidden = false;
     $("wPause").hidden = false; $("wSkip").hidden = false; $("wStop").textContent = "Закончить"; stopArmed = false;
@@ -1056,7 +1168,8 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
     run = null;
     clearRun();
     $("wPause").hidden = false; $("wSkip").hidden = false; $("wStop").textContent = "Закончить";
-    $("clock").hidden = true; $("picker").hidden = mode !== "workout";
+    $("clock").hidden = true; $("picker").hidden = mode === "free";
+    renderPicker();
     setStatus("Выбери тренировку.");
   }
 
@@ -1066,22 +1179,31 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
 
   // ---------- modes ----------
   function setMode(m) {
-    if (run && !run.done && m !== "workout") return setStatus("Сначала закончи тренировку.", true);
+    if (run && !run.done && m !== (run.band ? "group" : "workout")) return setStatus("Сначала закончи тренировку.", true);
+    const changed = m !== mode;
+    if (changed && run && run.done) run = null; // a finished workout's end screen does not follow into another mode
     mode = m; store.set("mode", m);
     $("modeWorkout").setAttribute("aria-pressed", m === "workout");
     $("modeFree").setAttribute("aria-pressed", m === "free");
+    $("modeGroup").setAttribute("aria-pressed", m === "group");
     $("cats").hidden = m !== "free";
     $("songSel").hidden = m !== "free";
-    $("picker").hidden = m !== "workout" || !!run;
-    $("clock").hidden = m !== "workout" || !run;
+    $("picker").hidden = m === "free" || !!run;
+    $("clock").hidden = m === "free" || !run;
+    if (changed) {
+      // personal and group memory differ: redraw what shows it, and reopen the loaded exercise at this mode's tempo
+      renderPicker(); renderDone(); if ($("lib").open) renderLib();
+      if (current && !run) loadExercise(current, { autoplay: false });
+    }
     $("reroll").hidden = m !== "free";
     $("keysHelp").innerHTML = m === "free"
       ? "<kbd>Пробел</kbd> играть или пауза · <kbd>1</kbd>–<kbd>5</kbd> категории · <kbd>←</kbd> <kbd>→</kbd> темп ±5 BPM"
       : "<kbd>Пробел</kbd> пауза всей тренировки · <kbd>N</kbd> следующий шаг · <kbd>←</kbd> <kbd>→</kbd> темп ±5 BPM";
-    if (m === "workout" && !run) { api.stop(); }
+    if (m !== "free" && !run) { api.stop(); }
   }
   $("modeWorkout").addEventListener("click", () => setMode("workout"));
   $("modeFree").addEventListener("click", () => setMode("free"));
+  $("modeGroup").addEventListener("click", () => setMode("group"));
 
   // ---------- tempo ----------
   function clampPct(p) { return Math.max(25, Math.min(150, p)); }
@@ -1097,7 +1219,7 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
     updateTempoLabel();
     if (save) saveSpeed();
   }
-  function saveSpeed() { if (current && !noSaveTempo) store.set("speed:" + current.id, Number($("speed").value) / 100); }
+  function saveSpeed() { if (current && !noSaveTempo) store.set(P() + "speed:" + current.id, Number($("speed").value) / 100); }
   function stepBpm(delta) {
     if (!baseTempo) return;
     const bpm = Math.round(baseTempo * Number($("speed").value) / 100) + delta;
@@ -1143,7 +1265,7 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
     b.hidden = !current || !current.song;
     b.setAttribute("aria-pressed", !!current && isDone(current));
   }
-  function toggleDone(ex) { store.set("done:" + ex.id, !isDone(ex)); renderDone(); renderLib(); if (run && !run.done) renderClock(); }
+  function toggleDone(ex) { store.set(P() + "done:" + ex.id, !isDone(ex)); renderDone(); renderLib(); if (run && !run.done) renderClock(); else if (mode === "group") renderPicker(); }
   $("doneBtn").addEventListener("click", () => current && toggleDone(current));
 
   $("playBtn").addEventListener("click", () => {
@@ -1258,7 +1380,7 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
   })();
   setMode(mode);
   renderCats();
-  window.__drum = { get run() { return run; }, enterStep: (i) => enterStep(i), get current() { return current; }, weight, pickSmart, pickSongPart, songsOf, partsOf, expand, get workouts() { return workouts; }, startWorkout, loadExercise, get exercises() { return exercises; }, renderNums };
+  window.__drum = { get run() { return run; }, enterStep: (i) => enterStep(i), get current() { return current; }, weight, pickSmart, pickSongPart, songsOf, partsOf, expand, groupPlan, groupSteps, startGroup, setMode, get workouts() { return workouts; }, startWorkout, loadExercise, get exercises() { return exercises; }, renderNums };
 })();
 </script>
 </body>
