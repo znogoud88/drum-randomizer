@@ -378,6 +378,19 @@ dialog.ask .row { margin-top: 14px; justify-content: space-between; }
     set(k, v) { try { localStorage.setItem("drumrand:" + k, JSON.stringify(v)); } catch {} },
     del(k) { try { localStorage.removeItem("drumrand:" + k); } catch {} },
   };
+  // Renamed files: what the browser remembers about the old name (tempo, last played, star, learned, track, song picks)
+  // moves to the new name once. Add a pair here when a file is renamed and its memory should survive.
+  const RENAMED = [
+    ["songs/lefort_adolf_breakdown.gp", "songs/lefort_beast_breakdown.gp"],
+    ["songs/lefort_maggie_breakdown.gp", "songs/lefort_addicted_breakdown.gp"],
+    ["lefort_adolf", "lefort_beast"], ["lefort_maggie", "lefort_addicted"],
+  ];
+  for (const [from, to] of RENAMED) for (const k of ["speed", "last", "star", "done", "track", "picks"]) {
+    const v = store.get(k + ":" + from, null);
+    if (v === null) continue;
+    if (store.get(k + ":" + to, null) === null) store.set(k + ":" + to, v);
+    store.del(k + ":" + from);
+  }
 
   let exercises = [];
   let workouts = [];
